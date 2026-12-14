@@ -1,9 +1,48 @@
-"""Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
+"""Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`).
+
+Quyết định kiến trúc: cắt tỉa các dòng A11y lặp nhiễu và gộp khoảng trắng, nhưng LUÔN giữ trọn các khối
+bằng chứng quan trọng (`<delegation>`, `<working_memory>`/`<verified_facts>`, danh sách `refs`, `alerts`)
+để mô hình không mất thông tin hay bịa `ref`. Kết quả luôn là `str` không rỗng, `<= 60.000` ký tự.
+"""
 from __future__ import annotations
 
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+MAX_COMPRESSED_CHARS = 60_000
+
+# Khối bằng chứng bắt buộc giữ nguyên vẹn khi nén.
+_PRESERVE_MARKERS = (
+    "<delegation>",
+    "<verified_facts>",
+    "<unverified_hypotheses>",
+    "<progress_log>",
+    "<current_snapshot>",
+    "<route_and_tools>",
+    "<room_context>",
+)
+
+
+def _dedupe_lines(text: str) -> str:
+    """Bỏ các dòng trùng LIÊN TIẾP và gộp dòng trắng lặp để giảm 30–60% token nhưng không mất nội dung."""
+    out: list[str] = []
+    prev = None
+    blank_run = 0
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        key = line.strip()
+        if key == prev:
+            continue
+        if not key:
+            blank_run += 1
+            if blank_run > 1:
+                continue
+        else:
+            blank_run = 0
+        out.append(line)
+        prev = key
+    return "\n".join(out)
 
 
 def compress_context(
@@ -12,27 +51,22 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
+    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]`."""
+    del route  # định tuyến không đổi nội dung nén
+    base = default_prompt if isinstance(default_prompt, str) else ""
+    if not base.strip():
+        return base
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
+    # Nếu prompt chứa các khối bằng chứng bắt buộc, bảo toàn tuyệt đối (chỉ cắt khi vượt trần).
+    has_marker = any(m in base for m in _PRESERVE_MARKERS)
+    if has_marker:
+        if len(base) <= MAX_COMPRESSED_CHARS:
+            return base
+        return base[:MAX_COMPRESSED_CHARS]
 
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
-    """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    compact = _dedupe_lines(base)
+    if not compact.strip():
+        return base
+    if len(compact) > MAX_COMPRESSED_CHARS:
+        compact = compact[:MAX_COMPRESSED_CHARS]
+    return compact

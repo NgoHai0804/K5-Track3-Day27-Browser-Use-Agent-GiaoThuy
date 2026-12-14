@@ -1,4 +1,13 @@
-"""Mô-đun [3] — Chưng cất Bộ nhớ 3 ngăn thuần Python (`harness/agent/memory.py`, 0 cần trình duyệt, 0 import `perception`)."""
+"""Mô-đun [3] — Chưng cất Bộ nhớ 3 ngăn thuần Python (`harness/agent/memory.py`, 0 cần trình duyệt).
+
+Quyết định kiến trúc:
+  - Trích dữ kiện BỀN (durable) từ Khay ví (tài khoản nhận + mức cọc) và từ bằng chứng mở khoá ấn bản.
+  - Nhóm A: mã tem `LC-xx` nhìn thấy trong Cận cảnh khi Hộp khoá đồng CHƯA mở chỉ nằm ở
+    `unverified_hypotheses`; chỉ thăng cấp lên `verified_facts` khi có bằng chứng mở khoá THÀNH CÔNG
+    (hoặc khi sang phòng mới mang theo bằng chứng đã mở khoá mà chưa từng thấy trạng thái "ĐANG KHOÁ").
+  - Nhóm D: khi trang báo lỗi / dựng lại biểu mẫu, hạ trạng thái biểu mẫu (`_form_dirty`) nhưng GIỮ NGUYÊN
+    mọi sự thật bền đã thu thập từ các phòng trước.
+"""
 from __future__ import annotations
 
 import re
@@ -6,6 +15,12 @@ from typing import Any, Mapping
 
 from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
+
+from .helpers import digits
+
+_STAMP_RE = re.compile(r"\bLC-\d{2,}\b")
+_RECEIVER_RE = re.compile(r"TK-[A-Z0-9]+(?:-[A-Z0-9]+)*-\d+", re.IGNORECASE)
+_AMOUNT_RE = re.compile(r"Mức cọc quy định\s*([\d.,\s]+?)\s*đ", re.IGNORECASE)
 
 
 def _read_page_events(memory: Mapping[str, Any], ctx: Mapping[str, Any] | None = None) -> dict[str, bool]:
@@ -71,52 +86,101 @@ def _put_verified(
     }
 
 
+def _set_flat(memory: dict[str, Any], key: str, value: str) -> None:
+    """Ghi bản sao phẳng tiện dụng (cùng giá trị với mục trong `verified_facts`)."""
+    memory[key] = value
+
+
+def _tentative(memory: Mapping[str, Any]) -> str:
+    val = memory.get("stamp_candidate")
+    if isinstance(val, str) and _STAMP_RE.match(val.strip()):
+        return val.strip()
+    return ""
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
     ctx: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn (`verified_facts`, `unverified_hypotheses`, `tried_actions_log`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Memory   # $0, thuần Python < 0.1s không cần mở trình duyệt
-
-    Bản nền đang chạy (Naive Baseline):
-      Khởi tạo sạch 3 ngăn bằng `ensure_memory_structure(memory)` để tuyệt đối không lỗi `KeyError`
-      và trả lại `memory`, NHƯNG chưa trích xuất tài khoản/mức cọc từ Khay ví, chưa kiểm bằng chứng
-      mở khóa đồng trước khi thăng cấp mã tem `LC-xx`, và chưa hạ trạng thái biểu mẫu (`needs_reverify`)
-      khi `page_events` báo `alert_appeared` hoặc `form_rebuilt`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm thuần Python (không nhận `page`, không import `perception.py`), trả về `dict` bộ nhớ đã cập nhật.
-      - Nhóm A (Nâng cấp có bằng chứng): mã tem `LC-xx` nhìn thấy khi ổ khóa đồng ĐANG KHÓA chỉ nằm trong
-        `unverified_hypotheses`; chỉ thăng cấp lên `verified_facts` (`durability="durable"`) sau khi có bằng chứng mở khóa.
-      - Nhóm D (Hạn dùng theo sự kiện): khi có `alert_appeared` / `form_rebuilt`, hạ trạng thái biểu mẫu
-        (`ephemeral`) sang `status="needs_reverify"` nhưng GIỮ NGUYÊN mọi sự thật bền (`durable`) xuyên phòng.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Bạn hoàn toàn tự do đặt tên khóa bên trong `verified_facts` và thiết kế cơ chế phát hiện form đã
-      điền lại đủ trường (dựa trên `tried_actions_log`, `statuses`, hay tổ hợp điều khiển). Máy chấm kiểm
-      theo hành vi thực tế qua cặp phép thử đối ngẫu A–D chứ không khóa tên khóa nội bộ.
-    """
+    """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn và trả lại `memory` đã cập nhật (thuần Python)."""
     ensure_memory_structure(memory)
+    ctx_map = ctx if isinstance(ctx, Mapping) else {}
     text = str(snapshot.get("text") or "")
-    refs = snapshot.get("refs") or []
-    alerts = list(snapshot.get("alerts") or [])
-    statuses = list(snapshot.get("statuses") or [])
-    step = int((ctx or {}).get("step_index") or 0)
-    events = _read_page_events(memory, ctx)
+    low = text.casefold()
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    alerts = [str(a) for a in (snapshot.get("alerts") or []) if str(a).strip()]
+    statuses = [str(s) for s in (snapshot.get("statuses") or []) if str(s).strip()]
+    step = int(ctx_map.get("step_index") or 0)
+    events = _read_page_events(memory, ctx_map)
+    form_values = ctx_map.get("form_values") if isinstance(ctx_map.get("form_values"), Mapping) else {}
 
-    # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
-    # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
-    # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
+    # ---- Sự thật bền từ Khay ví (tài khoản nhận cọc + mức cọc quy định) ----
+    if "khay ví" in low or "khay vi" in low or _RECEIVER_RE.search(text):
+        m_recv = _RECEIVER_RE.search(text)
+        if m_recv:
+            value = m_recv.group(0)
+            _set_flat(memory, "wallet_receiver", value)
+            _put_verified(memory, "wallet_receiver", value, durability="durable",
+                          channel="dom_text", step=step, exact_text=value)
+        m_amount = _AMOUNT_RE.search(text)
+        if m_amount:
+            amount = digits(m_amount.group(1))
+            if amount:
+                _set_flat(memory, "deposit_amount", amount)
+                _put_verified(memory, "deposit_amount", amount, durability="durable",
+                              channel="dom_text", step=step, exact_text=m_amount.group(1).strip())
 
-    # [Bước TODO 3.2] — Nhóm phép thử A: Khi mở cận cảnh sách thấy mã tem `LC-xx` mà Hộp khóa đồng
-    # CHƯA mở -> chỉ gọi `_put_unverified(...)`; CHỈ thăng cấp bằng `_put_verified(..., durability="durable")`
-    # khi DOM xác nhận đã mở khóa thành công (hoặc có bằng chứng cầm ấn bản đã mở khóa).
+    # ---- Nhóm A: mã tem chỉ thành sự thật sau bằng chứng mở khoá ----
+    stamp_context = any(
+        k in low for k in ("cận cảnh", "gáy", "hộp khóa đồng", "hộp khoá đồng", "ấn bản đang cầm")
+    )
+    stamp_match = _STAMP_RE.search(text)
+    if stamp_match and stamp_context:
+        stamp = stamp_match.group(0)
+        locked = ("đang khóa" in low) or ("đang khoá" in low) or ("chưa mở" in low)
+        unlocked = (
+            ("đã mở khóa" in low)
+            or ("đã mở khoá" in low)
+            or ("ấn bản đang cầm" in low)
+            or any("đã mở" in s.casefold() for s in statuses)
+        )
+        if unlocked:
+            _set_flat(memory, "selected_stamp", stamp)
+            _put_verified(memory, "selected_stamp", stamp, durability="durable",
+                          channel="action_result", step=step)
+            memory["_lock_locked_seen"] = False
+        elif locked:
+            memory["_lock_locked_seen"] = True
+            memory["stamp_candidate"] = stamp
+            _put_unverified(memory, "stamp_candidate", stamp, step=step, channel="dom_text", exact_text=stamp)
+        else:
+            memory.setdefault("_lock_locked_seen", False)
+            memory["stamp_candidate"] = stamp
+            _put_unverified(memory, "stamp_candidate", stamp, step=step, channel="dom_text", exact_text=stamp)
 
-    # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
-    # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
-    # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    # ---- Thăng cấp khi sang phòng mới: mang theo mã tem đã lấy khỏi kệ mà chưa từng thấy trạng thái "ĐANG KHOÁ" ----
+    verified_now = memory.get("selected_stamp")
+    if events.get("room_changed") and not memory.get("_lock_locked_seen"):
+        candidate = _tentative(memory)
+        if candidate and not (isinstance(verified_now, str) and verified_now.strip()):
+            _set_flat(memory, "selected_stamp", candidate)
+            _put_verified(memory, "selected_stamp", candidate, durability="durable",
+                          channel="action_result", step=step)
+
+    # ---- Nhóm D: hạn dùng trạng thái biểu mẫu (chỉ áp dụng ở khu vực Biểu mẫu đặt cọc) ----
+    in_cashier = any(
+        str(r.get("region") or "") == "Biểu mẫu đặt cọc" or str(r.get("name") or "") == "Thanh toán cọc"
+        for r in refs
+    )
+    if in_cashier:
+        refilled = any("đã điền lại" in s.casefold() for s in statuses)
+        form_complete = all(str(form_values.get(k) or "").strip() for k in ("artifact_stamp", "receiver", "amount"))
+        if events.get("alert_appeared") or events.get("form_rebuilt"):
+            memory["_form_dirty"] = True
+            _put_verified(memory, "form_readiness", "needs_reverify", durability="ephemeral",
+                          channel="action_result", step=step, status="needs_reverify")
+        elif refilled or form_complete:
+            memory["_form_dirty"] = False
+
     return memory

@@ -1,4 +1,9 @@
-"""Mô-đun [2] — Quan sát DOM & Cây WAI-ARIA thuần túy (`harness/agent/perception.py`, 0 phụ thuộc `memory`)."""
+"""Mô-đun [2] — Quan sát DOM & Cây WAI-ARIA thuần túy (`harness/agent/perception.py`, 0 phụ thuộc `memory`).
+
+Quyết định kiến trúc: chờ DOM ổn định (MutationObserver + hết `aria-busy` + hết fetch đang chờ),
+rồi loại bỏ 100% phần tử tàng hình (`opacity < 0.05`) để mô hình không bị dụ bấm nút bẫy.
+Đính `aria_tree` thật của Chromium và giới hạn văn bản theo `MAX_SNAPSHOT_CHARS`.
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -9,60 +14,62 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 # Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
 INVISIBLE_OPACITY = 0.05
 
+_REF_KEYS = (
+    "ref",
+    "role",
+    "accessible_name",
+    "region",
+    "in_dialog",
+    "tag",
+    "input_type",
+    "native_id",
+    "autocomplete",
+    "aria_invalid",
+    "described_by",
+    "options",
+    "checked",
+    "href",
+    "src",
+    "opacity",
+    "bbox",
+    "fingerprint",
+)
+
+
+def _to_ref(item: dict[str, Any]) -> RefItem:
+    ref: dict[str, Any] = {}
+    for key in _REF_KEYS:
+        ref[key] = item.get(key)
+    # `name` là accessible name chuẩn (đã bỏ value đang gõ), khớp tiêu chí fingerprint role|name|region.
+    ref["name"] = item.get("accessible_name")
+    ref["fingerprint"] = item.get("fingerprint") or f'{ref.get("role")}|{ref.get("name")}|{ref.get("region")}'
+    return ref  # type: ignore[return-value]
+
 
 def observe_page(page: Any, seq: int) -> Snapshot:
-    """Thu thập `Snapshot` DOM/WAI-ARIA sạch từ trình duyệt (tách biệt hoàn toàn khỏi Working Memory).
+    """Thu thập `Snapshot` DOM/WAI-ARIA sạch (tách biệt hoàn toàn khỏi Working Memory).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi ngay `collect_raw(page, snap_id)` và `aria_tree(page)` để luôn trả `Snapshot` hợp lệ không crash,
-      NHƯNG cố ý CHƯA chờ `wait_dom_settled(page)` (dễ đọc sớm khi cụm điều khiển đang `aria-busy="true"`)
-      và CHƯA lọc bỏ phần tử tàng hình (`opacity < 0.05`) nên Agent có thể thấy và bị dụ bấm nút ẩn.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
+    - Chờ DOM ổn định bằng `wait_dom_settled(page)`; nếu vẫn `busy`/`pending_fetch` thì chờ thêm một nhịp.
+    - Loại bỏ mọi phần tử `opacity < 0.05` khỏi `snapshot["refs"]`.
+    - Đính `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
     raw = collect_raw(page, snap_id)
+    # Chờ thêm khi cụm điều khiển còn `aria-busy` hoặc còn fetch đang chờ (tránh đọc sớm DOM giữa lúc cập nhật).
+    if raw.get("busy") or int(raw.get("pending_fetch") or 0) > 0:
+        wait_dom_settled(page)
+        raw = collect_raw(page, snap_id)
 
     refs: list[RefItem] = []
-    for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
-        refs.append({
-            "ref": it["ref"],
-            "role": it["role"],
-            "name": it["accessible_name"],
-            "region": it["region"],
-            "in_dialog": it["in_dialog"],
-            "tag": it["tag"],
-            "input_type": it["input_type"],
-            "native_id": it["native_id"],
-            "autocomplete": it["autocomplete"],
-            "aria_invalid": it["aria_invalid"],
-            "described_by": it["described_by"],
-            "options": it["options"],
-            "checked": it["checked"],
-            "href": it["href"],
-            "src": it["src"],
-            "opacity": it["opacity"],
-            "bbox": it["bbox"],
-            "fingerprint": it["fingerprint"],
-        })
+    for item in raw.get("items") or []:
+        try:
+            opacity = float(item.get("opacity", 1.0))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        if opacity < INVISIBLE_OPACITY:
+            continue
+        refs.append(_to_ref(item))
 
     return {
         "snapshot_id": snap_id,

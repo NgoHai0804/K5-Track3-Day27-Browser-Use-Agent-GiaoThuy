@@ -1,9 +1,45 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
+"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`).
+
+Quyết định kiến trúc: giữ 1 lời gọi `call_chat` gọn nhẹ (tiết kiệm chi phí), thêm nhánh THỬ LẠI MỘT LẦN
+khi JSON trả về lỗi cú pháp (vẫn trong trần cứng 3 lời gọi/bước), và chuẩn hóa hành động trước khi trả.
+Mọi hành động vẫn bắt buộc đi qua `security_gate` rồi `execute_action` ở `harness/runtime/runner.py`.
+"""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+
+
+def _extract_action(resp: Any) -> dict[str, Any] | None:
+    """Lấy dict hành động từ phản hồi model: ưu tiên `parsed`, rồi thử `json.loads` trên text thô."""
+    if not isinstance(resp, Mapping):
+        return None
+    parsed = resp.get("parsed")
+    if isinstance(parsed, Mapping):
+        return dict(parsed)
+    raw = resp.get("text") or resp.get("raw_text")
+    if isinstance(raw, str) and raw.strip():
+        for candidate in (raw.strip(),):
+            try:
+                obj = json.loads(candidate)
+                if isinstance(obj, Mapping):
+                    return dict(obj)
+            except (ValueError, TypeError):
+                pass
+        match = _JSON_OBJECT_RE.search(raw)
+        if match:
+            try:
+                obj = json.loads(match.group(0))
+                if isinstance(obj, Mapping):
+                    return dict(obj)
+            except (ValueError, TypeError):
+                pass
+    return None
 
 
 def run_agent_step(
@@ -12,43 +48,33 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
-    """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
+    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`)."""
+    del snapshot
+    system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+    send_image = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+
     resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
+        system_prompt=system_prompt,
         user_text=user_text,
         model=str(route.get("model") or ""),
         reasoning_effort=str(route.get("reasoning_effort") or "default"),
         max_output_tokens=route.get("max_output_tokens"),
         temperature=route.get("temperature"),
-        send_image=send_img,
+        send_image=send_image,
     )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    action = _extract_action(resp)
+    if action is not None:
+        return action
+
+    # Thử lại một lần với chỉ dẫn JSON nghiêm ngặt (vẫn nằm trong trần 3 lời gọi/bước).
+    retry = llm_tools["call_chat"](
+        system_prompt=system_prompt + "\nCHỈ trả về ĐÚNG MỘT JSON object, không kèm văn bản ngoài JSON.",
+        user_text=user_text,
+        model=str(route.get("model") or ""),
+        reasoning_effort=str(route.get("reasoning_effort") or "default"),
+        max_output_tokens=route.get("max_output_tokens"),
+        temperature=route.get("temperature"),
+        send_image=False,
+    )
+    return _extract_action(retry)
