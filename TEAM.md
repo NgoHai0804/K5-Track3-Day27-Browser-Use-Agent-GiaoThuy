@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Trần Minh Đức | <email>@vinuni.edu.vn | 2A202603977 |
-| Trần Thị Nhài | <email>@vinuni.edu.vn | 2A202603911 |
-| Ngô Ngọc Hải | <email>@vinuni.edu.vn | 2A202603939 |
+| Trần Minh Đức | 26ai.ductm4@vinuni.edu.vn | 2A202603977 |
+| Trần Thị Nhài | 26ai.nhaitt@vinuni.edu.vn | 2A202603911 |
+| Ngô Ngọc Hải | 26ai.hainn2@vinuni.edu.vn | 2A202603939 |
