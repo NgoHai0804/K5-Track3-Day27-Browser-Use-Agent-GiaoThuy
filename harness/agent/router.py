@@ -43,9 +43,17 @@ def _resolve_tier(tier: str) -> str:
     return cheapest_chat_model()
 
 
+def _is_door_to_other_room(ref: Any) -> bool:
+    """Nút cửa dẫn sang khu vực khác mang tên khu vực KẾ TIẾP — bỏ qua khi dò khu vực HIỆN TẠI."""
+    name = str(ref.get("name") or "").casefold()
+    return name.startswith("cửa") and " sang " in name
+
+
 def _blob(refs: list[Any]) -> str:
     parts: list[str] = []
     for r in refs:
+        if _is_door_to_other_room(r):
+            continue
         parts.append(str(r.get("name") or ""))
         parts.append(str(r.get("region") or ""))
     return " ".join(parts).casefold()
@@ -59,6 +67,9 @@ def _detect_context(snapshot: Snapshot, has_images: bool) -> str | None:
         return "thu_ngan"
     if any(k in blob for k in ("thanh toán cọc", "khay ví", "sổ giao dịch", "máy thu ngân", "biên lai")):
         return "thu_ngan"
+    # Tín hiệu riêng của khu kệ ấn bản & ổ khoá đứng TRƯỚC khí áp (tránh gán nhầm khi trang nhắc tên phòng khác).
+    if any(k in blob for k in ("hộp khoá", "hộp khóa", "ngăn thẻ", "tờ dặn", "bánh số")):
+        return "muc_luc"
     if any(k in blob for k in ("trạm điều khiển", "hồ sơ ấn bản", "quy chế", "khí áp", "bao gói")):
         return "khi_ap"
     if has_images or any(k in blob for k in ("hộp khoá", "hộp khóa", "ngăn thẻ", "tờ dặn", "bánh số", "đèn")):
