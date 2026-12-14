@@ -41,17 +41,24 @@
 
 ## 2. Số liệu đo trên 2 đề công khai
 
-> Số lấy từ `python -m simulation.grade_local --case public_case_1` và `--case public_case_2`
-> (khi chạy đủ 3 lượt model thật). Bản kịch bản $0 dùng để kiểm chức năng, không dùng điền bảng.
+> Số lấy từ `python -m simulation.grade_local --case <đề> --yes` (3 lượt model thật, key cá nhân), ghi lại
+> bằng `--json-out`. Lượt kịch bản $0 và bộ phép thử cặp A–D đạt **4/4 phòng** và **5/5 cặp** trên cả hai
+> đề, nên `N = 1,00` ở cả hai.
 
-| Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
+| Đề | Phiên bản | Phòng qua (3 lượt model thật) | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | 4/4 (mô phỏng) | — | — | — | — | — |
-| `public_case_1` | **Bản hoàn thiện** | 4/4 (mô phỏng) | — | — | — | — | — |
-| `public_case_2` | **Bản hoàn thiện** | 4/4 (mô phỏng) | — | — | — | — | — |
+| `public_case_1` | v3 (bản chốt) | Lượt 1: 3/4 · Lượt 2: 3/4 · Lượt 3: chạm trần 240s cục bộ | 1,00 / 0,50 / 0,38 / 0,00 | 120.081 · 119.219 | 0,0205 · 0,0201 | ~2,0 | **51,9** |
+| `public_case_2` | v3 (bản chốt) | cả 3 lượt chạm trần 240s cục bộ (hộp đen ghi nhận đã tới Phòng 4) | 1,00 / 0,00 / 0,00 / 0,00 | 0 (bị dừng) | 0 | — | 30,0 |
 
-> Ghi chú: cột số thực (token/chi phí/`T/T₀`) được điền sau khi chạy `grade_local` đủ 3 lượt model thật
-> trên máy nhóm. Về logic, Harness qua đủ 4 phòng trên cả hai đề công khai bằng lượt kịch bản $0.
+> **Ghi chú về cách đo (quan trọng).** `simulation.grade_local` giới hạn **240 giây mỗi lượt**
+> (`timeout_sec`, không đổi được từ CLI), trong khi máy chấm chính thức cho **900 giây/lượt**. Mọi lượt vượt
+> 240s bị dừng và ghi `0 token`. Ở `public_case_2`, hộp đen 4 file cho thấy Agent **đã đi đúng tới Phòng 4
+> (Thu ngân)** trước khi bị dừng, nên điểm 30,0 phản ánh trần cục bộ chứ không phải lỗi logic.
+>
+> Ở `public_case_1`, cả 2 lượt chạy hết đều **trượt Phòng 2 (Mục lục)**: nút cửa *"Cửa gỗ sồi kính sang
+> Buồng Khí Áp (đang khoá)"* chứa từ khoá `"khí áp"`, khiến `router.py` gán `context_id="khi_ap"` (sai) cho
+> phòng Mục lục và model nhận nhầm khối `SKILL.md`. Ở `public_case_2` thứ tự phòng khác nên phòng Mục lục
+> được định tuyến đúng.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
@@ -62,3 +69,8 @@
 - **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** khi cổng thanh toán treo vô hạn mà
   không trả cảnh báo lẫn dòng Sổ (`PAID`/`FAILED`), Agent không đủ căn cứ để phân biệt "chưa ghi nhận" hay
   "đã trừ tiền" — hiện chỉ xử lý được các kết cục đã có tín hiệu trên trang (cảnh báo mơ hồ hoặc dòng Sổ).
+- **Giới hạn định tuyến còn lại (quan sát qua hộp đen `grade_local`):** `router.py` nhận diện khu vực theo
+  từ khoá WAI-ARIA nên bị nhầm khi một nút **cửa sang phòng kế tiếp** mang tên phòng sau — điển hình cửa
+  *"... sang Buồng Khí Áp (đang khoá)"* trong phòng Mục lục chứa `"khí áp"`, khiến `context_id` chọn nhầm
+  `[CONTEXT: khi_ap]`. Hướng vá tối thiểu (chưa áp dụng ở bản chốt): ưu tiên tín hiệu `muc_luc`
+  (hộp khoá / ngăn thẻ / đèn / bánh số) trước `khi_ap`, hoặc bỏ qua các ref dạng cửa khi dò `context_id`.
