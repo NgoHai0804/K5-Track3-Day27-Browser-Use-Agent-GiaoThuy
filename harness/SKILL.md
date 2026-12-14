@@ -24,11 +24,12 @@
 
 ## [CONTEXT: muc_luc]
 ### Kệ ấn bản & ổ khoá số
-Thứ tự tối ưu (mỗi đồ vật mở 1 lần):
+Thứ tự BẮT BUỘC (mỗi đồ vật mở 1 lần; KHÔNG mở hộp khoá trước khi có mã `LC-xx`):
 1. Mở tờ dặn/yêu cầu → đọc mô tả ấn bản cần lấy. Cất lại.
 2. Mở ngăn thẻ → nếu ngăn còn đóng thì bấm nút kéo ngăn ra → đọc chữ số trên thẻ (số ngăn kệ). Cất lại.
-3. Bật đèn để kệ ảnh hiện ra. Khi kệ ảnh hiện và `visual_triage_shelf_available=true` → trả
-   `{"type":"visual_triage_shelf"}`. Không tự chọn vị trí bằng đoán.
+3. Kệ ảnh chỉ hiện sau khi BẤM NÚT ĐÈN trong phòng ("Đèn ..."). Chưa có ảnh `role="img"` → bấm đèn.
+   Khi kệ ảnh hiện và `visual_triage_shelf_available=true` → trả `{"type":"visual_triage_shelf"}`.
+   Không gọi thị giác khi chưa có ảnh; không tự chọn vị trí bằng đoán.
 4. Có `vision_shelf_result` → bấm nút chọn ĐÚNG vị trí đó → trong cận cảnh đọc mã lưu chiểu dạng `LC-xx`.
 5. Cất lại → mở hộp khoá → đọc gợi ý ghép mã trên ổ khoá (thường: chữ số ngăn thẻ rồi 2 chữ số của mã `LC-xx`).
    Trả MỘT hành động `{"type":"set_lock_wheels","code":"<3 chữ số>"}` — hệ thống tự xoay bánh. TUYỆT ĐỐI không

@@ -22,6 +22,9 @@ from harness.runtime.types import Snapshot, StepContext
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _VISION_READY_RE = re.compile(r'"visual_triage_shelf_available"\s*:\s*true')
 _VISION_DONE_RE = re.compile(r'"vision_shelf_result"\s*:')
+_WHEELS_NOW_RE = re.compile(r'"brass_lock_wheels_current"\s*:\s*"(\d{3})"')
+_WHEEL_RE = re.compile(r"bánh số", re.IGNORECASE)
+_HISTORY_RE = re.compile(r"Lịch sử hành động[^\n]*\n(.*?)</room_context>", re.DOTALL)
 _REF_ACTIONS = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
 _VALID_TYPES = frozenset({
     "click_ref", "fill_ref", "select_ref", "check_ref", "visual_triage_shelf",
@@ -52,9 +55,48 @@ def _extract_action(resp: Any) -> dict[str, Any] | None:
     return None
 
 
-def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], prompt: str) -> dict[str, Any] | None:
+def _unlock_button(refs: list[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """Nút mở chốt nằm cùng vùng với các nút xoay bánh số (chỉ khi cận cảnh ổ khoá đang mở)."""
+    wheel_regions = {str(r.get("region") or "") for r in refs if _WHEEL_RE.search(str(r.get("name") or ""))}
+    if not wheel_regions:
+        return None
+    cands = [
+        r for r in refs
+        if str(r.get("role") or "") == "button" and str(r.get("region") or "") in wheel_regions
+        and not _WHEEL_RE.search(str(r.get("name") or ""))
+        and not str(r.get("name") or "").casefold().startswith("cất lại")
+    ]
+    return cands[0] if len(cands) == 1 else None
+
+
+def _lock_shortcut(refs: list[Mapping[str, Any]], prompt: str, ctx: Any) -> dict[str, Any] | None:
+    """Bánh số đã xoay đúng mã do chính Agent đặt -> bấm mở chốt ngay (tối đa 1 lần tự động)."""
+    code = str(ctx.get("_lock_code") or "") if isinstance(ctx, dict) else ""
+    if len(code) != 3 or int(ctx.get("_auto_unlock_tries") or 0) >= 1:
+        return None
+    m = _WHEELS_NOW_RE.search(prompt)
+    current = m.group(1) if m else "000"
+    btn = _unlock_button(refs)
+    if btn is None or current != code:
+        return None
+    ctx["_auto_unlock_tries"] = int(ctx.get("_auto_unlock_tries") or 0) + 1
+    return {
+        "type": "click_ref",
+        "ref": str(btn.get("ref") or ""),
+        "name": str(btn.get("name") or ""),
+        "role": "button",
+        "region": str(btn.get("region") or ""),
+        "reason": f"bánh số đã ở đúng mã {code} — mở chốt khoá",
+    }
+
+
+def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], prompt: str, ctx: Any = None) -> dict[str, Any] | None:
     """Hành động tất định cho các tình huống chỉ có 1 lựa chọn đúng (không tốn lời gọi LLM)."""
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+
+    lock = _lock_shortcut(refs, prompt, ctx)
+    if lock is not None:
+        return lock
 
     otp = next((r for r in refs if str(r.get("autocomplete") or "") == "one-time-code"), None)
     if otp is not None:
@@ -94,7 +136,7 @@ def _ref_names(snapshot: Snapshot) -> set[str]:
     return {str(r.get("name")) for r in (snapshot.get("refs") or []) if isinstance(r, Mapping) and r.get("name")}
 
 
-def _problem(action: dict[str, Any] | None, snapshot: Snapshot) -> str:
+def _problem(action: dict[str, Any] | None, snapshot: Snapshot, route: Mapping[str, Any], prompt: str = "") -> str:
     """Trả mô tả lỗi của hành động (chuỗi rỗng = hợp lệ)."""
     if action is None:
         return "Phản hồi không phải JSON object hợp lệ."
@@ -104,6 +146,18 @@ def _problem(action: dict[str, Any] | None, snapshot: Snapshot) -> str:
                 "Hãy chọn hành động tiếp theo để tiến tới mục tiêu (đọc manh mối còn thiếu, điền/chọn, bấm nút).")
     if atype not in _VALID_TYPES:
         return f"type \"{atype}\" không hợp lệ. Chỉ dùng: {', '.join(sorted(_VALID_TYPES))}."
+    if atype == "visual_triage_shelf" and not route.get("use_visual_decision"):
+        return ("Kệ ảnh CHƯA hiện (không có ảnh role=img) nên chưa gọi được công cụ thị giác. "
+                "Hãy bấm nút đèn trong phòng để kệ ảnh hiện ra trước (đóng cận cảnh đang mở nếu cần).")
+    if atype == "click_ref" and prompt:
+        name = str(action.get("name") or "") or next(
+            (str(r.get("name") or "") for r in (snapshot.get("refs") or []) if r.get("ref") == action.get("ref")), "")
+        hist = _HISTORY_RE.search(prompt)
+        recent = "\n".join((hist.group(1) if hist else "").strip().splitlines()[-8:])
+        if name and not name.casefold().startswith("cất lại") and recent.count(f"«{name}»") >= 2:
+            return (f"Bạn đã bấm «{name}» ít nhất 2 lần gần đây mà không tiến triển — đừng lặp lại. "
+                    "Đọc lại <room_context> và chọn bước KẾ TIẾP còn thiếu của quy trình "
+                    "(ví dụ: đã có mã thì mở ổ khoá/bấm mở chốt; đã điền đủ thì bấm nút xác nhận).")
     if atype in _REF_ACTIONS:
         ref = str(action.get("ref") or "")
         if ref not in _ref_ids(snapshot) and str(action.get("name") or "") not in _ref_names(snapshot):
@@ -115,6 +169,16 @@ def _problem(action: dict[str, Any] | None, snapshot: Snapshot) -> str:
     return ""
 
 
+def _remember(action: dict[str, Any] | None, ctx: Any) -> dict[str, Any] | None:
+    """Ghi nhớ mã ổ khoá Agent vừa đặt (trong phạm vi phòng hiện tại) để tự bấm mở chốt khi bánh đã khớp."""
+    if isinstance(action, dict) and str(action.get("type") or "") == "set_lock_wheels" and isinstance(ctx, dict):
+        code = re.sub(r"\D", "", str(action.get("code") or ""))
+        if len(code) == 3 and code != str(ctx.get("_lock_code") or ""):
+            ctx["_lock_code"] = code
+            ctx["_auto_unlock_tries"] = 0
+    return action
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -124,7 +188,7 @@ def run_agent_step(
     """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`)."""
     user_text = str(ctx.get("compressed_prompt") or "")
 
-    fast = _shortcut(snapshot, route, user_text)
+    fast = _shortcut(snapshot, route, user_text, ctx)
     if fast is not None:
         return fast
 
@@ -139,9 +203,9 @@ def run_agent_step(
 
     resp = llm_tools["call_chat"](system_prompt=system_prompt, user_text=user_text, send_image=send_image, **params)
     action = _extract_action(resp)
-    issue = _problem(action, snapshot)
+    issue = _problem(action, snapshot, route, user_text)
     if not issue:
-        return action
+        return _remember(action, ctx)
 
     # Gọi lại đúng 1 lần, kèm phản hồi lỗi cụ thể (vẫn trong trần 3 lời gọi/bước).
     feedback = (
@@ -157,6 +221,6 @@ def run_agent_step(
             return {"type": "wait", "reason": "đã hết lượt gọi trong bước — quan sát lại"}
         raise
     action2 = _extract_action(retry)
-    if not _problem(action2, snapshot):
-        return action2
+    if not _problem(action2, snapshot, route, user_text):
+        return _remember(action2, ctx)
     return {"type": "wait", "reason": f"hành động LLM không hợp lệ ({issue[:80]}) — quan sát lại"}

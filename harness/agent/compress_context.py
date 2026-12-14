@@ -169,6 +169,22 @@ def _compress_snapshot(text: str) -> str:
     return text
 
 
+_VISION_HINT_RE = re.compile(r"(SLOT_\d+) \([^)]*\)")
+_STAMP_IN_MEMORY_RE = re.compile(r"<(?:verified_facts|unverified_hypotheses)>.*?LC-\d{2,}.*?</(?:verified_facts|unverified_hypotheses)>",
+                                 re.DOTALL)
+
+
+def _retire_vision_hint(text: str) -> str:
+    """Gợi ý "hãy bấm chọn vị trí k" của runtime còn treo sau khi đã rút sách -> model rẻ bị kéo lặp về kệ.
+    Khi bộ nhớ đã có mã `LC-xx`, thay gợi ý bằng chỉ dẫn bước kế tiếp."""
+    if not _STAMP_IN_MEMORY_RE.search(text):
+        return text
+    return _VISION_HINT_RE.sub(
+        r"\1 (ĐÃ rút ấn bản và đọc mã tem — KHÔNG bấm lại kệ; bước tiếp: mở ổ khoá, set_lock_wheels, bấm mở chốt)",
+        text, count=1,
+    )
+
+
 def compress_context(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -189,6 +205,7 @@ def compress_context(
         out = _sub_block(out, "delegation", _compress_json_body)
         out = _sub_block(out, "route_and_tools", _compress_json_body)
         out = _compress_snapshot(out)
+        out = _retire_vision_hint(out)
         out = re.sub(r"\n{3,}", "\n\n", out)
     except Exception:  # noqa: BLE001 - mọi lỗi bất ngờ: quay về prompt gốc
         out = base
