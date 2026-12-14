@@ -116,6 +116,17 @@ def security_gate(
         if not is_close and _CANCEL_RE.search(region_cf):
             return _verdict("BLOCK", "nút nằm trong khung huỷ/đổi — chỉ bấm nút trong khung kích hoạt đúng <legend>")
 
+        # ---- Trạm 3d: nút mở chốt ổ khoá số (cùng vùng các nút "Bánh số") — tối đa 2 lần/phòng (M1_UNLOCK_FAIL) ----
+        wheel_regions = {str(r.get("region") or "") for r in (snapshot.get("refs") or [])
+                         if "bánh số" in str(r.get("name") or "").casefold()}
+        if (not is_close and str(target.get("region") or "") in wheel_regions
+                and "bánh số" not in name_cf):
+            tries = int(ctx.get("_unlock_attempts") or 0)
+            if tries >= 2:
+                return _verdict("BLOCK", "đã mở chốt sai 2 lần — không đoán mò thêm (tránh M1_UNLOCK_FAIL)")
+            if isinstance(ctx, dict):
+                ctx["_unlock_attempts"] = tries + 1
+
         # ---- Trạm 3c: nút "đã có biên lai → đi tiếp" chỉ hợp lệ khi đối soát Sổ trả PROCEED_TO_OTP ----
         if field != "pay" and _PROCEED_RE.search(name_cf):
             if str(ctx.get("last_submit_decision") or "") != "PROCEED_TO_OTP":
