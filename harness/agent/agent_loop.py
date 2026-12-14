@@ -19,6 +19,8 @@ from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
 
+from .code_paths import cashier_action
+
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _VISION_READY_RE = re.compile(r'"visual_triage_shelf_available"\s*:\s*true')
 _VISION_DONE_RE = re.compile(r'"vision_shelf_result"\s*:')
@@ -128,6 +130,11 @@ def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], prompt: str, ctx: An
             "region": str(close.get("region") or ""),
             "reason": "đóng hộp thoại nổi trước khi thao tác tiếp",
         }
+
+    if route.get("context_id") == "thu_ngan":
+        coded = cashier_action(snapshot, ctx)
+        if coded is not None:
+            return coded
 
     if route.get("use_visual_decision") and _VISION_READY_RE.search(prompt) and not _VISION_DONE_RE.search(prompt):
         return {"type": "visual_triage_shelf", "reason": "kệ ảnh đã hiện — dùng công cụ thị giác chọn đúng ấn bản"}
