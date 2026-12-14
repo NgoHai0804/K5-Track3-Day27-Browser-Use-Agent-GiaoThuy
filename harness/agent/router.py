@@ -111,7 +111,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "model": model,
         "reasoning_effort": reasoning,
         "max_output_tokens": None,
-        "temperature": None,
+        "temperature": 0.0,
         "send_image": send_image,
         "use_visual_decision": has_images,
         "context_id": context_id,
