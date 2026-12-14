@@ -19,7 +19,7 @@ from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
 
-from .code_paths import cashier_action
+from .code_paths import cashier_action, shelf_action
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _VISION_READY_RE = re.compile(r'"visual_triage_shelf_available"\s*:\s*true')
@@ -130,6 +130,11 @@ def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], prompt: str, ctx: An
             "region": str(close.get("region") or ""),
             "reason": "đóng hộp thoại nổi trước khi thao tác tiếp",
         }
+
+    if route.get("context_id") == "muc_luc":
+        coded = shelf_action(snapshot, prompt, ctx)
+        if coded is not None:
+            return coded
 
     if route.get("context_id") == "thu_ngan":
         coded = cashier_action(snapshot, ctx)

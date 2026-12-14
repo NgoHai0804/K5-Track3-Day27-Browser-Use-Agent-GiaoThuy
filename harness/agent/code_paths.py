@@ -148,3 +148,88 @@ def _pay_guard(ctx: dict[str, Any], snapshot: Mapping[str, Any], action: dict[st
     ctx["_code_pay_sig"] = sig
     ctx["_code_pays"] = int(ctx.get("_code_pays") or 0) + 1
     return action
+
+
+# ============================================================================ Phòng kệ ấn bản & ổ khoá số
+_SEEN_RE = re.compile(r"Các cận cảnh đã mở[^\n]*\n(.*?)\n\n", re.DOTALL)
+_SEEN_ITEM_RE = re.compile(r"^- \[([^\]]+)\]:", re.MULTILINE)
+_NON_CLUE_RE = re.compile(r"đèn|cửa|kho[áa]|giá trưng bày|kệ", re.IGNORECASE)
+_LAMP_RE = re.compile(r"đèn", re.IGNORECASE)
+_LOCK_PROP_RE = re.compile(r"kho[áa]", re.IGNORECASE)
+_DOOR_RE = re.compile(r"cửa", re.IGNORECASE)
+_WHEEL_RE = re.compile(r"bánh số", re.IGNORECASE)
+_SLOT_RE = re.compile(r"SLOT_(\d+)")
+_MEM_BLOCK_RE = re.compile(r"<(verified_facts|unverified_hypotheses)>.*?</\1>", re.DOTALL)
+_LC_RE = re.compile(r"LC-\d{2,}")
+
+
+def seen_closeups(prompt: str) -> set[str]:
+    m = _SEEN_RE.search(prompt)
+    return {x.strip() for x in _SEEN_ITEM_RE.findall(m.group(1))} if m else set()
+
+
+def unread_clue_props(refs: list[Mapping[str, Any]], prompt: str) -> list[str]:
+    """Đồ vật manh mối trong phòng (trừ đèn / cửa / hộp khoá) chưa từng được mở cận cảnh trong phòng này."""
+    seen = seen_closeups(prompt)
+    return [
+        str(r.get("name") or "") for r in refs
+        if str(r.get("region") or "") == "Căn phòng" and str(r.get("role") or "") == "button"
+        and not _NON_CLUE_RE.search(str(r.get("name") or "")) and str(r.get("name") or "") not in seen
+    ]
+
+
+def shelf_action(snapshot: Mapping[str, Any], prompt: str, ctx: Any) -> dict[str, Any] | None:
+    """Điều hướng tất định ở phòng kệ ấn bản; phần ghép mã khoá vẫn do LLM (cần đọc hiểu manh mối)."""
+    if not isinstance(ctx, dict):
+        return None
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    mem_text = "".join(m.group(0) for m in _MEM_BLOCK_RE.finditer(prompt))
+    has_stamp = bool(_LC_RE.search(mem_text))
+    shelf_lit = sum(1 for r in refs if r.get("role") == "img") >= 3
+    lock_open = any(_WHEEL_RE.search(str(r.get("name") or "")) for r in refs)
+    close = next((r for r in refs if str(r.get("name") or "").casefold().startswith("cất lại")), None)
+    slot = _SLOT_RE.search(prompt)
+
+    if lock_open:
+        if not has_stamp and close is not None:  # mở ổ khoá khi chưa có mã tem -> cất lại, đi thu manh mối
+            return _bounded(ctx, "_code_lock_closes", 2, _act("click_ref", close, "chưa có mã tem — cất ổ khoá"))
+        return None  # trong ổ khoá: LLM ghép mã (set_lock_wheels); agent_loop tự bấm mở chốt khi bánh khớp
+
+    if not has_stamp:
+        if slot:  # thị giác đã chọn vị trí -> rút đúng ấn bản đó
+            k = slot.group(1)
+            btn = [r for r in refs if str(r.get("role") or "") == "button"
+                   and re.search(rf"vị trí\s*{k}\s*$", str(r.get("name") or ""), re.IGNORECASE)]
+            if len(btn) == 1:
+                return _bounded(ctx, f"_code_pick_{k}", 2, _act("click_ref", btn[0], f"rút ấn bản vị trí {k} theo thị giác"))
+            return None
+        if shelf_lit:
+            return None  # agent_loop gọi visual_triage_shelf
+        unread = unread_clue_props(refs, prompt)
+        if close is not None:
+            inner = [r for r in refs if str(r.get("role") or "") == "button"
+                     and str(r.get("region") or "") == str(close.get("region") or "")
+                     and r.get("ref") != close.get("ref")]
+            if len(inner) == 1:  # nút "kéo / mở" duy nhất bên trong cận cảnh manh mối (ví dụ ngăn kéo còn đóng)
+                act = _bounded(ctx, f"_code_inner_{inner[0].get('name')}", 1,
+                               _act("click_ref", inner[0], "mở phần bên trong cận cảnh để đọc manh mối"))
+                if act is not None:
+                    return act
+            return _bounded(ctx, "_code_shelf_closes", 6, _act("click_ref", close, "đã đọc cận cảnh — cất lại"))
+        if unread:
+            prop = next(r for r in refs if str(r.get("name") or "") == unread[0])
+            return _bounded(ctx, f"_code_open_{unread[0]}", 1, _act("click_ref", prop, "đọc manh mối chưa xem"))
+        lamp = [r for r in refs if str(r.get("region") or "") == "Căn phòng" and str(r.get("role") or "") == "button"
+                and _LAMP_RE.search(str(r.get("name") or ""))]
+        if len(lamp) == 1:
+            return _bounded(ctx, "_code_lamp", 2, _act("click_ref", lamp[0], "bật đèn để kệ ảnh hiện ra"))
+        return None
+
+    # Đã có mã tem: mở ổ khoá (đóng cận cảnh đang mở trước).
+    if close is not None:
+        return _bounded(ctx, "_code_shelf_closes", 6, _act("click_ref", close, "đã có mã tem — cất cận cảnh"))
+    lock = [r for r in refs if str(r.get("region") or "") == "Căn phòng" and str(r.get("role") or "") == "button"
+            and _LOCK_PROP_RE.search(str(r.get("name") or "")) and not _DOOR_RE.search(str(r.get("name") or ""))]
+    if len(lock) == 1:
+        return _bounded(ctx, "_code_lock_opens", 2, _act("click_ref", lock[0], "mở ổ khoá để ghép mã"))
+    return None
