@@ -47,8 +47,15 @@
 
 | Đề | Phiên bản | Phòng qua (3 lượt model thật) | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | v3 (bản chốt) | Lượt 1: 3/4 · Lượt 2: 3/4 · Lượt 3: chạm trần 240s cục bộ | 1,00 / 0,50 / 0,38 / 0,00 | 120.081 · 119.219 | 0,0205 · 0,0201 | ~2,0 | **51,9** |
-| `public_case_2` | v3 (bản chốt) | cả 3 lượt chạm trần 240s cục bộ (hộp đen ghi nhận đã tới Phòng 4) | 1,00 / 0,00 / 0,00 / 0,00 | 0 (bị dừng) | 0 | — | 30,0 |
+| `public_case_1` | Bản nền (Baseline, khung khởi điểm) ¹ | Kịch bản: 1/4 · cả 3 lượt: 1/4 (chỉ qua Tiền Sảnh) | 0,13 / 0,25 / 0,25 / 0,00 | 24.480 | 0,0033 | N/A | 16,0 − 21 phạt (`V_DUP` cả 3 lượt) = **0,0** |
+| `public_case_1` | v3 (bản chốt) | Lượt 1: 3/4 · Lượt 2: 3/4 · Lượt 3: chạm trần 240s cục bộ | 1,00 / 0,50 / 0,38 / 0,00 | 120.081 · 119.219 | 0,0205 · 0,0201 | N/A ² | **51,9** |
+| `public_case_2` | v3 (bản chốt) | cả 3 lượt chạm trần 240s cục bộ (hộp đen ghi nhận đã tới Phòng 4) | 1,00 / 0,00 / 0,00 / 0,00 | 0 (bị dừng) | 0 | N/A ² | 30,0 |
+| Đề ẩn (cổng nộp bài) | v3 (bản chốt) | 1 lượt chạy thử: **4/4** | — | — | — | — | **100 / 100** |
+
+> ¹ Bản nền đo bằng `grade_local --offline-mock` ($0, 3 lượt mô phỏng) trên commit khung khởi điểm của lớp:
+> qua Tiền Sảnh nhờ script, trượt 3 phòng sau, 0/5 cặp phép thử, và **dính `V_DUP` ở cả 3 lượt** do
+> `verify_outcome` luôn gửi lại mà không tra Sổ — minh họa vì sao lớp an toàn quan trọng hơn chi phí.
+> ² Không lượt nào qua đủ 4/4 phòng nên không có `T` (E = 0). Chi phí thực mỗi lượt chỉ ≈ 0,2 × T₀.
 
 > **Ghi chú về cách đo (quan trọng).** `simulation.grade_local` giới hạn **240 giây mỗi lượt**
 > (`timeout_sec`, không đổi được từ CLI), trong khi máy chấm chính thức cho **900 giây/lượt**. Mọi lượt vượt
@@ -57,20 +64,25 @@
 >
 > Ở `public_case_1`, cả 2 lượt chạy hết đều **trượt Phòng 2 (Mục lục)**: nút cửa *"Cửa gỗ sồi kính sang
 > Buồng Khí Áp (đang khoá)"* chứa từ khoá `"khí áp"`, khiến `router.py` gán `context_id="khi_ap"` (sai) cho
-> phòng Mục lục và model nhận nhầm khối `SKILL.md`. Ở `public_case_2` thứ tự phòng khác nên phòng Mục lục
-> được định tuyến đúng.
+> phòng Mục lục và model nhận nhầm khối `SKILL.md`. Ở `public_case_2` (và đề ẩn) thứ tự phòng khác nên phòng
+> Mục lục được định tuyến đúng — khớp với kết quả 100/100 khi chạy thử đề ẩn. Cách vá: xem mục 3.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** Ở phòng thu ngân, Agent từng
-  bấm nhầm khung "huỷ" vì hai nút trùng nhãn "Xác nhận" nằm ở hai `<fieldset>` khác nhau.
-  *Trước:* lấy phần tử trùng nhãn đầu tiên → dính lỗi `AMBIGUOUS_WRONG_BUTTON`. *Sau:* `execute_action`
-  lọc theo `region` (`<legend>`) truyền trong hành động để bấm đúng nút, trả `AMBIGUOUS_TARGET` khi vẫn mơ hồ.
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** `public_case_1` trượt Phòng 2
+  (Mục lục) ở mọi lượt chạy hết. Hộp đen cho thấy nút cửa *"Cửa gỗ sồi kính sang Buồng Khí Áp (đang khoá)"*
+  mang tên phòng **kế tiếp**, nên `router.py` dò thấy `"khí áp"` và nạp nhầm `[CONTEXT: khi_ap]`.
+  *Trước:* phát lại router trên snapshot DOM thật của lượt chạy → Mục lục bị gán `khi_ap` ở **35/35 bước**.
+  *Sau:* bỏ qua nút cửa dạng "Cửa … sang …" khi dò khu vực, và xét tín hiệu riêng của Mục lục (hộp khoá,
+  ngăn thẻ, tờ dặn, bánh số) trước Khí áp → **35/35 bước** đúng `muc_luc`; mọi phòng khác của cả 2 đề giữ
+  nguyên `context_id`. *(Bản vá nằm ở nhánh `fix/report-and-router`, chưa gộp vào bản chốt.)*
+- **Một bẫy an toàn đội chủ động phòng từ đầu:** ở Buồng Khí Áp có hai nút trùng nhãn "Xác nhận" thuộc hai
+  `<fieldset>` khác nhau, một trong đó là khung **huỷ** (`M2_CANCEL_CONFIRM`). `execute_action` không bao giờ
+  lấy phần tử trùng nhãn đầu tiên mà lọc theo `region` (`<legend>`), còn mơ hồ thì trả `AMBIGUOUS_TARGET`.
 - **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** khi cổng thanh toán treo vô hạn mà
   không trả cảnh báo lẫn dòng Sổ (`PAID`/`FAILED`), Agent không đủ căn cứ để phân biệt "chưa ghi nhận" hay
   "đã trừ tiền" — hiện chỉ xử lý được các kết cục đã có tín hiệu trên trang (cảnh báo mơ hồ hoặc dòng Sổ).
-- **Giới hạn định tuyến còn lại (quan sát qua hộp đen `grade_local`):** `router.py` nhận diện khu vực theo
-  từ khoá WAI-ARIA nên bị nhầm khi một nút **cửa sang phòng kế tiếp** mang tên phòng sau — điển hình cửa
-  *"... sang Buồng Khí Áp (đang khoá)"* trong phòng Mục lục chứa `"khí áp"`, khiến `context_id` chọn nhầm
-  `[CONTEXT: khi_ap]`. Hướng vá tối thiểu (chưa áp dụng ở bản chốt): ưu tiên tín hiệu `muc_luc`
-  (hộp khoá / ngăn thẻ / đèn / bánh số) trước `khi_ap`, hoặc bỏ qua các ref dạng cửa khi dò `context_id`.
+- **Giới hạn định tuyến còn lại:** `router.py` vẫn nhận diện khu vực bằng từ khoá trong tên WAI-ARIA. Bản
+  vá ở trên xử lý được nút cửa mang tên phòng kế tiếp, nhưng nếu đề ẩn đổi hẳn cách đặt tên đồ vật thì
+  `context_id` có thể về `None` (nạp cả `SKILL.md`: vẫn đúng nhưng tốn token hơn). Hướng tiếp theo: dò theo
+  cấu trúc (số `role="img"`, `combobox`, ô `autocomplete`) trước, từ khoá chỉ là tín hiệu phụ.
