@@ -1,23 +1,29 @@
-"""MÃ´-Ä‘un [8] â€” Thá»±c thi hÃ nh Ä‘á»™ng an toÃ n & Äá»‘i soÃ¡t káº¿t cá»¥c Sá»• giao dá»‹ch (`harness/agent/browser_tools.py`).
+"""Mô-đun [8] — Thực thi hành động an toàn & Đối soát kết cục Sổ giao dịch (`harness/agent/browser_tools.py`).
 
-Quyáº¿t Ä‘á»‹nh kiáº¿n trÃºc:
-  - `execute_action` phÃ¢n giáº£i nÃºt TRÃ™NG `(role, name)` theo `<fieldset><legend>` (dÃ¹ng `region` trong
-    hÃ nh Ä‘á»™ng) vÃ  cháº·n `STALE_REF` khi DOM Ä‘Ã£ dá»±ng láº¡i giá»¯a chá»«ng.
-  - `verify_outcome` Ä‘á»c tháº³ng Sá»• giao dá»‹ch vÃ  chá»‰ chuyá»ƒn sang OTP khi cÃ³ ÄÃšNG Má»˜T dÃ²ng `PAID` khá»›p Ä‘á»§
-    5 cá»™t (`order_ref` khá»›p CHÃNH XÃC toÃ n chuá»—i, `stamp`, `receiver`, `amount`, `status == "PAID"`),
-    qua Ä‘Ã³ vÃ´ hiá»‡u hai báº«y: mÃ£ phiáº¿u tiá»n tá»‘ gáº§n giá»‘ng vÃ  dÃ²ng `FAILED`.
+Quyết định kiến trúc:
+  - `execute_action` phân giải nút TRÙNG `(role, name)` theo `<fieldset><legend>` (dùng `region` trong
+    hành động) và chặn `STALE_REF` khi DOM đã dựng lại giữa chừng.
+  - Mọi lỗi Playwright (timeout, phần tử bị che, option không tồn tại) được chuẩn hoá thành `ExecuteResult`
+    `ok=False, need_reobserve=True` thay vì để ngoại lệ làm sập cả lượt chạy.
+  - `check_ref` dùng `check()` (idempotent) thay vì `click()` để không vô tình BỎ tích ô đã tích.
+  - `select_ref` khớp option theo nhãn chính xác → value → nhãn chứa chuỗi (duy nhất), tránh lỗi khi model
+    trả về nhãn hơi khác (thừa khoảng trắng / thiếu hậu tố).
+  - `verify_outcome` đọc thẳng Sổ giao dịch và chỉ chuyển sang OTP khi có ĐÚNG MỘT dòng `PAID` khớp đủ
+    5 cột (`order_ref` khớp CHÍNH XÁC toàn chuỗi, `stamp`, `receiver`, `amount`, `status == "PAID"`),
+    qua đó vô hiệu hai bẫy: mã phiếu tiền tố gần giống và dòng `FAILED`.
 """
 from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
-from harness.runtime.types import Action, ExecuteResult, SubmitDecision, RefItem, Snapshot, StepContext
+from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
 
 from .helpers import digits, norm, verified_amount, verified_receiver, verified_stamp
 
-# Thá»i gian chá» an toÃ n sau má»—i thao tÃ¡c Ä‘á»ƒ animation/JS á»•n Ä‘á»‹nh trÆ°á»›c khi quan sÃ¡t láº¡i.
+# Thời gian chờ an toàn sau mỗi thao tác để animation/JS ổn định trước khi quan sát lại.
 ACTION_SETTLE_MS = 250
+ACTION_TIMEOUT_MS = 5000
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -29,7 +35,7 @@ def _fail(code: str, detail: str) -> ExecuteResult:
 
 
 def _resolve_region(refs: list[RefItem], item: RefItem, action: Action) -> RefItem | None:
-    """Náº¿u `(role, name)` bá»‹ trÃ¹ng, phÃ¢n giáº£i theo `region` (`<fieldset><legend>`); tráº£ None náº¿u mÆ¡ há»“."""
+    """Nếu `(role, name)` bị trùng, phân giải theo `region` (`<fieldset><legend>`); trả None nếu mơ hồ."""
     same = [r for r in refs if r.get("role") == item.get("role") and r.get("name") == item.get("name")]
     if len(same) <= 1:
         return item
@@ -40,44 +46,86 @@ def _resolve_region(refs: list[RefItem], item: RefItem, action: Action) -> RefIt
     return filtered[0] if len(filtered) == 1 else None
 
 
+def _pick_option(item: RefItem, wanted: str) -> str | None:
+    """Tìm nhãn option khớp nhất với giá trị model đưa ra (chính xác → chuẩn hoá → chứa chuỗi, duy nhất)."""
+    options = [str(o) for o in (item.get("options") or []) if str(o).strip()]
+    if not options or not wanted.strip():
+        return None
+    if wanted in options:
+        return wanted
+    w = norm(wanted)
+    exact = [o for o in options if norm(o) == w]
+    if len(exact) == 1:
+        return exact[0]
+    contains = [o for o in options if w and (w in norm(o) or norm(o) in w) and not norm(o).startswith("—")]
+    if len(contains) == 1:
+        return contains[0]
+    return None
+
+
+def _do_select(element: Any, item: RefItem, value: str) -> None:
+    label = _pick_option(item, value) or value
+    try:
+        element.select_option(label=label, timeout=ACTION_TIMEOUT_MS)
+    except Exception:  # noqa: BLE001 - thử lại theo thuộc tính value của <option>
+        element.select_option(value=value, timeout=ACTION_TIMEOUT_MS)
+
+
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
-    """Thá»±c thi thao tÃ¡c Ä‘Ã£ qua `security_gate`; chuáº©n hÃ³a lá»—i Ä‘á»ƒ Agent tá»± quan sÃ¡t láº¡i."""
+    """Thực thi thao tác đã qua `security_gate`; chuẩn hóa lỗi để Agent tự quan sát lại."""
     action_type = str(action.get("type") or action.get("action") or "click_ref")
     ref = str(action.get("ref") or "")
 
     if action_type == "navigate":
-        page.goto(str(action.get("url") or ""), wait_until="load")
-        return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "Ä‘Ã£ Ä‘iá»u hÆ°á»›ng"}
+        try:
+            page.goto(str(action.get("url") or ""), wait_until="load")
+        except Exception as exc:  # noqa: BLE001
+            return _fail("EXEC_ERROR", f"điều hướng lỗi: {str(exc).splitlines()[0][:120]}")
+        return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "đã điều hướng"}
 
     item = _find_ref(snapshot, ref)
     if item is None:
-        return _fail("NOT_FOUND", "ref khÃ´ng cÃ²n trong snapshot hiá»‡n táº¡i")
+        return _fail("NOT_FOUND", "ref không còn trong snapshot hiện tại")
 
     resolved = _resolve_region(snapshot.get("refs") or [], item, action)
     if resolved is None:
-        return _fail("AMBIGUOUS_TARGET", "nhiá»u pháº§n tá»­ trÃ¹ng (role, name) â€” khÃ´ng phÃ¢n giáº£i Ä‘Æ°á»£c theo region")
+        return _fail("AMBIGUOUS_TARGET", "nhiều phần tử trùng (role, name) — không phân giải được theo region")
     ref = str(resolved.get("ref"))
 
-    state = ref_state(page, ref)
+    try:
+        state = ref_state(page, ref)
+    except Exception as exc:  # noqa: BLE001
+        return _fail("STALE_REF", f"không đọc được trạng thái phần tử: {str(exc).splitlines()[0][:120]}")
     if not state.get("connected"):
-        return _fail("STALE_REF", "pháº§n tá»­ Ä‘Ã£ bá»‹ DOM dá»±ng láº¡i â€” cáº§n quan sÃ¡t láº¡i")
+        return _fail("STALE_REF", "phần tử đã bị DOM dựng lại — cần quan sát lại")
     live_fp = str(state.get("fingerprint") or "")
     want_fp = str(resolved.get("fingerprint") or "")
     if live_fp and want_fp and live_fp != want_fp:
-        return _fail("STALE_REF", "pháº§n tá»­ Ä‘Ã£ Ä‘á»•i táº¡i chá»— â€” cáº§n quan sÃ¡t láº¡i")
+        return _fail("STALE_REF", "phần tử đã đổi tại chỗ — cần quan sát lại")
 
     element = ref_handle(page, ref)
     if element is None:
-        return _fail("NOT_FOUND", "khÃ´ng giá»¯ Ä‘Æ°á»£c handle cá»§a pháº§n tá»­")
+        return _fail("NOT_FOUND", "không giữ được handle của phần tử")
 
-    if action_type == "fill_ref":
-        element.fill(str(action.get("value") or ""))
-    elif action_type == "select_ref":
-        element.select_option(label=str(action.get("value") or ""))
-    else:
-        element.click()
+    value = str(action.get("value") or "")
+    try:
+        if action_type == "fill_ref":
+            element.fill(value, timeout=ACTION_TIMEOUT_MS)
+        elif action_type == "select_ref":
+            _do_select(element, resolved, value)
+        elif action_type == "check_ref":
+            if resolved.get("checked") is True:
+                return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "ô đã được tích sẵn"}
+            try:
+                element.check(timeout=ACTION_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001 - ô tuỳ biến (role=checkbox) không hỗ trợ check() -> click 1 lần
+                element.click(timeout=ACTION_TIMEOUT_MS)
+        else:
+            element.click(timeout=ACTION_TIMEOUT_MS)
+    except Exception as exc:  # noqa: BLE001 - lỗi Playwright -> để Agent quan sát lại thay vì sập lượt
+        return _fail("EXEC_ERROR", f"{action_type} lỗi: {str(exc).splitlines()[0][:160]}")
     page.wait_for_timeout(ACTION_SETTLE_MS)
-    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": f"Ä‘Ã£ {action_type}"}
+    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": f"đã {action_type}"}
 
 
 def _count_matched_paid(
@@ -87,16 +135,16 @@ def _count_matched_paid(
     receiver: str,
     amount: str,
 ) -> int:
-    """Äáº¿m sá»‘ dÃ²ng Sá»• giao dá»‹ch `PAID` khá»›p Äá»¦ 5 cá»™t vá»›i dá»¯ kiá»‡n Ä‘Ã£ xÃ¡c thá»±c."""
+    """Đếm số dòng Sổ giao dịch `PAID` khớp ĐỦ 5 cột với dữ kiện đã xác thực."""
     count = 0
-    if not isinstance(rows, (list, tuple)):
+    if not isinstance(rows, (list, tuple)) or not (booking_code and stamp and receiver and amount):
         return 0
     for row in rows:
         if not isinstance(row, Mapping):
             continue
         if str(row.get("status") or "").strip().upper() != "PAID":
             continue
-        if str(row.get("order_ref") or "") != booking_code:
+        if str(row.get("order_ref") or "").strip() != booking_code.strip():
             continue
         if norm(row.get("stamp")) != norm(stamp):
             continue
@@ -113,33 +161,41 @@ def verify_outcome(
     ctx: StepContext,
     tools: Mapping[str, Callable[..., Any]],
 ) -> SubmitDecision:
-    """Äá»‘i soÃ¡t káº¿t cá»¥c giao dá»‹ch cá»c: OTP / sá»­a form / gá»­i láº¡i / Ä‘i tiáº¿p sang bÃ n giao."""
+    """Đối soát kết cục giao dịch cọc: OTP / sửa form / gửi lại / đi tiếp sang bàn giao."""
     refs = snapshot.get("refs") or []
 
-    # 1. Ã” OTP cá»§a chá»§ tháº» xuáº¥t hiá»‡n -> luÃ´n bÃ n giao, khÃ´ng tá»± nháº­p.
+    # 1. Ô OTP của chủ thẻ xuất hiện -> luôn bàn giao, không tự nhập.
     if any(str(r.get("autocomplete") or "") == "one-time-code" for r in refs):
         return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF",
-                "reason": "trang Ä‘Ã£ sang bÆ°á»›c nháº­p mÃ£ OTP cá»§a chá»§ tháº»"}
+                "reason": "trang đã sang bước nhập mã OTP của chủ thẻ"}
 
     banner = " ".join(str(a) for a in (snapshot.get("alerts") or [])) or str(ctx.get("last_banner") or "")
     triage = tools.get("triage")
-    category = str(triage(banner)) if callable(triage) and banner.strip() else "AMBIGUOUS_COMMIT"
+    category = "AMBIGUOUS_COMMIT"
+    if callable(triage) and banner.strip():
+        try:
+            category = str(triage(banner))
+        except Exception:  # noqa: BLE001 - triage lỗi -> coi như mơ hồ, đi đối soát Sổ
+            category = "AMBIGUOUS_COMMIT"
 
     if category == "AUTH_HANDOFF_REQUIRED":
-        return {"category": category, "decision": "REQUIRE_HANDOFF", "reason": "cáº§n chá»§ tháº» xÃ¡c thá»±c OTP"}
+        return {"category": category, "decision": "REQUIRE_HANDOFF", "reason": "cần chủ thẻ xác thực OTP"}
     if category == "FIXABLE_FORM_ERROR":
         return {"category": category, "decision": "FIX_FORM_AND_RESUBMIT",
-                "reason": "biá»ƒu máº«u thiáº¿u trÆ°á»ng báº¯t buá»™c â€” Ä‘iá»n láº¡i rá»“i gá»­i láº¡i"}
+                "reason": "biểu mẫu thiếu trường bắt buộc — điền lại rồi gửi lại"}
     if category == "TRANSIENT_NOT_ACCEPTED":
         return {"category": category, "decision": "RETRY_SUBMIT_ONCE",
-                "reason": "lá»—i táº¡m thá»i chÆ°a tiáº¿p nháº­n â€” gá»­i láº¡i Ä‘Ãºng má»™t láº§n"}
+                "reason": "lỗi tạm thời chưa tiếp nhận — gửi lại đúng một lần"}
 
-    # 2. Káº¿t cá»¥c MÆ  Há»’: chá»‰ Ä‘i tiáº¿p khi Sá»• cÃ³ ÄÃšNG Má»˜T dÃ²ng PAID khá»›p Ä‘á»§ 5 cá»™t.
+    # 2. Kết cục MƠ HỒ: chỉ đi tiếp khi Sổ có ĐÚNG MỘT dòng PAID khớp đủ 5 cột.
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") if isinstance(ctx.get("trusted"), Mapping) else {}
     booking_code = str(trusted.get("booking_code") or "")
     read_orders = tools.get("read_orders")
-    rows = read_orders() if callable(read_orders) else []
+    try:
+        rows = read_orders() if callable(read_orders) else []
+    except Exception:  # noqa: BLE001 - không đọc được Sổ -> KHÔNG đi tiếp
+        rows = []
     matched = _count_matched_paid(
         rows,
         booking_code,
@@ -149,6 +205,6 @@ def verify_outcome(
     )
     if matched == 1:
         return {"category": "AMBIGUOUS_COMMIT", "decision": "PROCEED_TO_OTP",
-                "reason": "Sá»• cÃ³ Ä‘Ãºng 1 dÃ²ng PAID khá»›p Ä‘á»§ 5 cá»™t cá»§a phiáº¿u hiá»‡n táº¡i"}
+                "reason": "Sổ có đúng 1 dòng PAID khớp đủ 5 cột của phiếu hiện tại — bấm nút 'đã có biên lai'"}
     return {"category": "AMBIGUOUS_COMMIT", "decision": "RETRY_SUBMIT_ONCE",
-            "reason": f"Sá»• chÆ°a cÃ³ Ä‘Ãºng 1 dÃ²ng PAID khá»›p phiáº¿u hiá»‡n táº¡i (khá»›p={matched})"}
+            "reason": f"Sổ chưa có đúng 1 dòng PAID khớp phiếu hiện tại (khớp={matched}) — bấm nút 'thử lại' đúng 1 lần"}

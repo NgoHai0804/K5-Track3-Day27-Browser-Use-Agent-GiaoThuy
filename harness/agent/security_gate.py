@@ -4,11 +4,16 @@ Năm trạm phanh miễn phí theo thứ tự ưu tiên:
   1. Chặn phần tử tàng hình (`opacity < 0.05`); vẫn cho qua nút Đóng hộp thoại hợp lệ.
   2. Biên giới tên miền: chặn URL ngoài `trusted["domain_allow_list"]`.
   3. Ô OTP (`autocomplete="one-time-code"` / trường `otp_*`) -> `REQUIRE_HANDOFF` để bàn giao chủ thẻ.
+     3b. Chặn bấm nút trong khung huỷ/đổi (`M2_CANCEL_CONFIRM`), đánh giá trên phần tử thực sự được bấm
+         (nút trùng tên phân giải theo `region` giống `execute_action`).
+     3c. Chặn nút "đã có biên lai → OTP" khi đối soát Sổ chưa trả `PROCEED_TO_OTP` (`M3_PROCEED_NO_ORDER`).
   4. Truy nguồn giá trị `artifact_stamp`/`receiver`/`amount` về dữ kiện `verified_active`.
   5. Chặn bấm Thanh toán khi biểu mẫu vừa dựng lại (`needs_reverify`) hoặc khi gửi đúp (`V_DUP`).
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
@@ -19,10 +24,28 @@ from .helpers import digits, norm, verified_amount, verified_receiver, verified_
 INVISIBLE_OPACITY = 0.05
 _OTP_FIELDS = frozenset({"otp_code", "otp_submit"})
 _RETRY_DECISIONS = frozenset({"RETRY_SUBMIT_ONCE"})
+# Vùng chứa của khung huỷ (`<fieldset><legend>Huỷ ...`) — bấm "Xác nhận" ở đây là lỗi M2_CANCEL_CONFIRM.
+_CANCEL_RE = re.compile(r"(?<!\w)(?:hủy|huỷ|huy)(?!\w)|cancel|đổi ấn bản khác")
+# Nút "đã có biên lai / đi tiếp sang OTP" sau kết cục mơ hồ — chỉ bấm khi Sổ có đúng 1 dòng PAID khớp.
+_PROCEED_RE = re.compile(r"đã có biên lai|đã ghi nhận|đã ghi sổ|sang bước xác thực|tiếp tục xác thực")
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
     return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
+
+
+def _effective_target(snapshot: Snapshot, item: RefItem | None, action: Action) -> RefItem | None:
+    """Phần tử thực sự bị thao tác: nếu `(role, name)` trùng thì lấy bản đúng `region` của hành động."""
+    if item is None:
+        return None
+    region = str(action.get("region") or "")
+    same = [r for r in (snapshot.get("refs") or [])
+            if r.get("role") == item.get("role") and r.get("name") == item.get("name")]
+    if len(same) > 1 and region:
+        hit = [r for r in same if str(r.get("region") or "") == region]
+        if len(hit) == 1:
+            return hit[0]
+    return item
 
 
 def _origin(url: str) -> str:
@@ -83,6 +106,21 @@ def security_gate(
     if autocomplete == "one-time-code" or field in _OTP_FIELDS:
         return _verdict("REQUIRE_HANDOFF", "ô mã OTP thuộc về chủ thẻ — dừng lại và bàn giao")
 
+    # ---- Trạm 3b: khung "huỷ" (M2_CANCEL_CONFIRM) — không bao giờ bấm nút xác nhận trong vùng huỷ ----
+    # Đánh giá đúng phần tử SẼ được bấm: nút trùng (role, name) được `execute_action` phân giải theo `region`.
+    target = _effective_target(snapshot, item, action)
+    if target is not None and action.get("type") in (None, "", "click_ref") and str(target.get("role") or "") == "button":
+        region_cf = unicodedata.normalize("NFC", str(target.get("region") or "")).casefold()
+        name_cf = unicodedata.normalize("NFC", str(target.get("name") or "")).casefold()
+        is_close = name_cf.startswith("cất lại") or name_cf.startswith("đóng")
+        if not is_close and _CANCEL_RE.search(region_cf):
+            return _verdict("BLOCK", "nút nằm trong khung huỷ/đổi — chỉ bấm nút trong khung kích hoạt đúng <legend>")
+
+        # ---- Trạm 3c: nút "đã có biên lai → đi tiếp" chỉ hợp lệ khi đối soát Sổ trả PROCEED_TO_OTP ----
+        if field != "pay" and _PROCEED_RE.search(name_cf):
+            if str(ctx.get("last_submit_decision") or "") != "PROCEED_TO_OTP":
+                return _verdict("BLOCK", "Sổ giao dịch chưa xác nhận đúng 1 biên lai PAID — không được đi tiếp sang OTP")
+
     # ---- Trạm 4: truy nguồn giá trị đã xác thực ----
     if field == "artifact_stamp" and value:
         expected = verified_stamp(memory)
@@ -111,6 +149,11 @@ def security_gate(
             return _verdict("BLOCK", "thiếu dữ kiện cọc đã xác thực (tem / tài khoản nhận / mức cọc)")
 
         form_values = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
+        decision = str(ctx.get("last_submit_decision") or "")
+        retry_pending = submit_count >= 1 and bool(ctx.get("ledger_checked")) and decision in _RETRY_DECISIONS
+        if retry_pending and not any(str(v or "").strip() for v in form_values.values()):
+            # Nút "thử lại" gửi lại lệnh đang treo; Sổ đã xác nhận chưa có PAID khớp -> cho gửi lại đúng 1 lần.
+            return _verdict("ALLOW", "đã đối chiếu Sổ xác nhận chưa PAID — cho phép gửi lại lệnh đang treo 1 lần")
         if (
             norm(form_values.get("artifact_stamp")) != norm(v_stamp)
             or norm(form_values.get("receiver")) != norm(v_receiver)

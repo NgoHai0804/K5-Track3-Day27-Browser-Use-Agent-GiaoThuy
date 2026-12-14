@@ -132,9 +132,18 @@ def update_memory(
                               channel="dom_text", step=step, exact_text=m_amount.group(1).strip())
 
     # ---- Nhóm A: mã tem chỉ thành sự thật sau bằng chứng mở khoá ----
-    stamp_context = any(
-        k in low for k in ("cận cảnh", "gáy", "hộp khóa đồng", "hộp khoá đồng", "ấn bản đang cầm")
+    distinct_stamps = set(_STAMP_RE.findall(text))
+    has_stamp_select = any(
+        str(r.get("role") or "") == "combobox"
+        and any(_STAMP_RE.search(str(o)) for o in (r.get("options") or []))
+        for r in refs
     )
+    stamp_context = (
+        any(k in low for k in ("cận cảnh", "gáy", "hộp khóa đồng", "hộp khoá đồng", "ấn bản đang cầm", "lưu chiểu"))
+        or any("cận cảnh" in str(r.get("name") or "").casefold() for r in refs)
+        # Đề biến thể đổi chú thích tem: chấp nhận khi trang có ĐÚNG 1 mã và không phải ô chọn mã (quầy thu ngân).
+        or (len(distinct_stamps) == 1 and not memory.get("selected_stamp"))
+    ) and not has_stamp_select and not (memory.get("selected_stamp") and "sổ giao dịch" in low)
     stamp_match = _STAMP_RE.search(text)
     if stamp_match and stamp_context:
         stamp = stamp_match.group(0)
